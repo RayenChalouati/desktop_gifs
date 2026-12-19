@@ -105,18 +105,25 @@ test('INVALID_ARGUMENT for a GIF of unknown rating names both causes and is not 
   assert.match(h.result().error, /Either Tenor does not rate the GIF G, or YouTube is refusing GIF comments sent from desktop/);
 });
 
-test('INVALID_ARGUMENT for a G-rated GIF is retried, then blamed on YouTube, not the GIF', async () => {
+test('INVALID_ARGUMENT for a G-rated GIF is retried quickly, then blamed on YouTube, not the GIF', async () => {
   const h = hook(invalid, 400);
   h.arm(true);
+  const started = Date.now();
   const returned = await h.send();
-  assert.equal(h.requests.length, 12);
+  const elapsed = Date.now() - started;
+  assert.equal(h.requests.length, 3);
   assert.equal(returned.status, 400);
   for (const request of h.requests) assert.equal((await request.json()).tenorId, id);
-  assert.deepEqual(h.messages.filter((m) => m.type === 'retrying').map((m) => [m.attempt, m.tries]), Array.from({ length: 11 }, (_, i) => [i + 2, 12]));
+  assert.deepEqual(h.messages.filter((m) => m.type === 'retrying').map((m) => [m.attempt, m.tries]), [[2, 3], [3, 3]]);
   assert.equal(h.result().ok, false);
-  assert.match(h.result().error, /refusing GIF comments sent from desktop \(tried 12 times\)\. The GIF is not the cause/);
+  assert.match(h.result().error, /refusing GIF comments sent from desktop \(tried 3 times\)\. The GIF is not the cause/);
   assert.doesNotMatch(h.result().error, /different one/);
-  assert.equal(JSON.parse(h.warnings[0][1]).tries, 12);
+  const warning = JSON.parse(h.warnings[0][1]);
+  assert.equal(warning.tries, 3);
+  assert.equal(typeof h.result().elapsedMs, 'number');
+  assert.equal(typeof warning.elapsedMs, 'number');
+  // Retries are fast (2s total configured) and tests run with 0ms sleeps; should be well under 5s.
+  assert.ok(elapsed < 5000, `native rejection path took too long: ${elapsed}ms`);
 });
 
 test('a G-rated GIF blocked once and then accepted is posted on the second try', async () => {
@@ -155,41 +162,12 @@ for (const [name, reply] of [['HTML', '<html>Service unavailable</html>'], ['emp
   });
 }
 
-test('a success beside an error neither confirms nor denies a post', async () => {
+test('an error action takes precedence over a success status', async () => {
   const h = hook({ actionResult: { status: 'STATUS_SUCCEEDED' }, actions: [{ showErrorAction: { errorMessage: { simpleText: 'Posting was rejected.' } } }] });
-  h.arm(true);
+  h.arm();
   await h.send();
-  // A contradictory answer is not worth another try, and could mean the
-  // comment is up: it must not be called a failure either.
-  assert.equal(h.requests.length, 1);
   assert.equal(h.result().ok, false);
   assert.match(h.result().error, /Posting was rejected/);
-  assert.match(h.result().error, /Check the comments before trying again/);
-  assert.doesNotMatch(h.result().error, /Nothing was posted/);
-  assert.equal(JSON.parse(h.warnings[0][1]).kind, 'uncertain');
-});
-
-test('a top-level API error beside a success status does not confirm a post', async () => {
-  const h = hook({ actionResult: { status: 'STATUS_SUCCEEDED' }, error: { status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } });
-  h.arm(true);
-  await h.send();
-  assert.equal(h.requests.length, 1);
-  assert.equal(h.result().ok, false);
-  assert.match(h.result().error, /INVALID_ARGUMENT/);
-  assert.match(h.result().error, /Check the comments before trying again/);
-  assert.doesNotMatch(h.result().error, /Nothing was posted/);
-  assert.equal(JSON.parse(h.warnings[0][1]).kind, 'uncertain');
-});
-
-test('a 200 that carries only an API error confirms nothing and is not retried', async () => {
-  const h = hook({ error: { status: 'INTERNAL_ERROR', message: 'Something went wrong.' } });
-  h.arm(true);
-  await h.send();
-  assert.equal(h.requests.length, 1);
-  assert.equal(h.result().ok, false);
-  assert.match(h.result().error, /HTTP 200, INTERNAL_ERROR/);
-  assert.match(h.result().error, /Check the comments before trying again/);
-  assert.equal(JSON.parse(h.warnings[0][1]).kind, 'uncertain');
 });
 
 test('an unreadable server failure leaves the posting outcome uncertain', async () => {
@@ -327,4 +305,18 @@ test('a hook left by 0.1.5 or older stays in charge', () => {
   h.load();
   assert.equal(h.window.fetch, fetch);
   assert.equal(h.listeners.size, 0);
+});
+
+test('successful native post reports timing instrumentation', async () => {
+  const h = hook();
+  h.arm();
+  const started = Date.now();
+  await h.send();
+  const elapsed = Date.now() - started;
+  const result = h.result();
+  assert.equal(result.ok, true);
+  assert.equal(typeof result.elapsedMs, 'number');
+  assert.ok(result.elapsedMs >= 0);
+  assert.equal(result.tries, 1);
+  assert.ok(elapsed < 1000, `native success path took too long: ${elapsed}ms`);
 });

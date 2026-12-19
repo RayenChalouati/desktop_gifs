@@ -162,6 +162,7 @@
     scanQueued = false;
     if (retired) return;
     for (const box of document.querySelectorAll('ytd-commentbox')) addButton(box);
+    decorateTenorComments();
   }
   const scanner = new MutationObserver(() => {
     if (scanQueued) return;
@@ -173,6 +174,9 @@
   // are already there when this file is injected late.
   for (const el of document.querySelectorAll('.gcfy-btn, [data-gcfy-picker]')) el.remove();
   scan();
+  // Safety rescans for fresh page loads / SPA renders where comments appear after
+  // initial script execution but mutation timing is missed.
+  for (const ms of [0, 500, 1500, 3000]) setTimeout(() => { if (!retired) scan(); }, ms);
 
   // ------------------------------------------------------------------ picker
 
@@ -454,6 +458,251 @@
     }
   }
 
+  // --------------------------------------------------- tenor comment rendering
+
+  const TENOR_MEDIA_URL_RE = /https?:\/\/(?:media\d*|c)\.tenor\.com\/\S+/i;
+  const TENOR_ID_ONLY_RE = /^\d{6,20}$/;
+  const TENOR_PATH_RE = /^[A-Za-z0-9_-]{10,24}\/\S+\.(?:gif|webp|mp4|png)$/i;
+  const TENOR_PATH_IN_TEXT_RE = /(?:^|[\s\n])([A-Za-z0-9_-]{10,24}\/\S+\.(?:gif|webp|mp4|png))(?:[\s\n]|$)/i;
+  const TENOR_BRACKET_RE = /\[<([A-Za-z0-9_-]{10,24}\/\S+\.(?:gif|webp|mp4|png))>\]/i;
+  const tenorPath = (url) => url.replace(/^https?:\/\/(?:media\d*|c)\.tenor\.com\//, '');
+
+  function hideTextFragment(el, frag) {
+    if (!frag || !el) return;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const at = node.data.indexOf(frag);
+      if (at === -1) continue;
+      const before = node.data.slice(0, at).replace(/[\n\r]+$/, '');
+      const after = node.data.slice(at + frag.length).replace(/^[\n\r]+/, '');
+      const hidden = document.createElement('span');
+      hidden.style.display = 'none';
+      hidden.textContent = node.data.slice(at);
+      const parent = node.parentNode;
+      if (before) parent.insertBefore(document.createTextNode(before), node);
+      parent.insertBefore(hidden, node);
+      if (after) parent.insertBefore(document.createTextNode(after), node);
+      parent.removeChild(node);
+      break;
+    }
+  }
+
+  function commentTextEl(commentEl) {
+    return commentEl.querySelector('#content-text')
+      || commentEl.querySelector('yt-formatted-string')
+      || commentEl.querySelector('[id="content-text"]');
+  }
+
+  function injectTenorGif(commentEl, tenorUrl) {
+    if (commentEl.dataset.gcfyTenor === '1' && commentEl.dataset.gcfyTenorUrl === tenorUrl) return;
+    // If already rendered for a different URL, reset the old render.
+    if (commentEl.dataset.gcfyTenor === '1' && commentEl.dataset.gcfyTenorUrl !== tenorUrl) {
+      const old = commentEl.querySelector('.gcfy-comment-gif');
+      if (old) old.remove();
+      const oldText = commentTextEl(commentEl);
+      if (oldText) oldText.style.display = '';
+    }
+    commentEl.dataset.gcfyTenor = '1';
+    commentEl.dataset.gcfyTenorUrl = tenorUrl;
+    delete commentEl.dataset.gcfyTenorPending;
+
+    const textEl = commentTextEl(commentEl);
+    const root = textEl || commentEl;
+
+    for (const link of root.querySelectorAll('a')) {
+      const href = link.href || '';
+      const label = link.textContent || '';
+      if (href.includes('tenor.com') || label.includes('tenor.com')) link.style.display = 'none';
+    }
+
+    if (textEl) {
+      const t = textEl.textContent.trim();
+      if (TENOR_PATH_RE.test(t) || TENOR_ID_ONLY_RE.test(t) || /^https?:\/\/(?:media\d*|c)\.tenor\.com\/\S/.test(t)) {
+        textEl.style.display = 'none';
+      } else {
+        const path = tenorPath(tenorUrl);
+        hideTextFragment(textEl, `[<${path}>]`);
+        hideTextFragment(textEl, path);
+        hideTextFragment(textEl, tenorUrl);
+        const domainMatch = tenorUrl.match(/^https?:\/\/[^/]+\//);
+        if (domainMatch) hideTextFragment(textEl, domainMatch[0]);
+        // Final sweep: hide any remaining text nodes that still contain a tenor.com URL.
+        const tenorNodes = [];
+        const tw = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT);
+        for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+          if (n.data.includes('tenor.com')) tenorNodes.push(n);
+        }
+        for (const n of tenorNodes) {
+          if (!n.parentNode) continue;
+          const m = n.data.match(/https?:\/\/(?:media\d*|c)\.tenor\.com\/\S+/i);
+          if (m) {
+            hideTextFragment(n.parentNode, m[0]);
+            continue;
+          }
+          // Fallback: hide just the domain fragment if the URL was split across nodes.
+          const domain = n.data.match(/https?:\/\/(?:media\d*|c)\.tenor\.com\/?/i);
+          if (domain) hideTextFragment(n.parentNode, domain[0]);
+        }
+      }
+    }
+
+    if (!commentEl.querySelector('.gcfy-comment-gif')) {
+      const wrap = document.createElement('div');
+      wrap.className = 'gcfy-comment-gif';
+      const img = document.createElement('img');
+      img.src = tenorUrl;
+      img.alt = 'GIF';
+      img.referrerPolicy = 'no-referrer';
+      img.loading = 'lazy';
+      wrap.appendChild(img);
+      (textEl || commentEl).after(wrap);
+    }
+  }
+
+  function decodeRedirectUrl(href) {
+    try {
+      const u = new URL(href, location.origin);
+      if (u.pathname === '/redirect') {
+        const q = u.searchParams.get('q');
+        if (q) return q;
+      }
+    } catch (_) {}
+    return href || '';
+  }
+
+  function tenorUrlFromComment(commentEl) {
+    const textEl = commentTextEl(commentEl);
+    const root = textEl || commentEl;
+
+    for (const link of root.querySelectorAll('a')) {
+      const href = link.href || '';
+      const decoded = decodeRedirectUrl(href);
+      const candidates = [link.textContent || '', href, decoded];
+      for (const c of candidates) {
+        const m = TENOR_MEDIA_URL_RE.exec(c);
+        if (m) return m[0].replace(/[.,!?)\]]+$/, '');
+      }
+      // Also handle percent-encoded URLs inside redirect params.
+      try {
+        const decodedHref = decodeURIComponent(href);
+        const m = TENOR_MEDIA_URL_RE.exec(decodedHref);
+        if (m) return m[0].replace(/[.,!?)\]]+$/, '');
+      } catch (_) {}
+    }
+
+    const text = root.textContent || '';
+    const fromText = TENOR_MEDIA_URL_RE.exec(text);
+    if (fromText) return fromText[0].replace(/[.,!?)\]]+$/, '');
+
+    // Sometimes the URL is present in HTML but not linkified in text the same way.
+    const fromHtml = (root.innerHTML || '').match(/https?:\/\/(?:media\d*|c)\.tenor\.com\/[^<"'\s]+/i);
+    if (fromHtml) return fromHtml[0].replace(/[.,!?)\]]+$/, '');
+
+    const trimmed = text.trim();
+    if (TENOR_PATH_RE.test(trimmed)) return `https://media.tenor.com/${trimmed}`;
+    const pm = TENOR_PATH_IN_TEXT_RE.exec(text);
+    if (pm) return `https://media.tenor.com/${pm[1]}`;
+    const bm = TENOR_BRACKET_RE.exec(text);
+    if (bm) return `https://media.tenor.com/${bm[1]}`;
+    return null;
+  }
+
+  function decorateTenorComments() {
+    // Reset recycled comment elements (YouTube can reuse DOM nodes on sort/navigation).
+    for (const commentEl of document.querySelectorAll(
+      'ytd-comment-renderer[data-gcfy-tenor], ytd-comment-view-model[data-gcfy-tenor]',
+    )) {
+      const storedUrl = commentEl.dataset.gcfyTenorUrl;
+      if (!storedUrl) continue;
+      const textEl = commentTextEl(commentEl);
+      const root = textEl || commentEl;
+      const path = tenorPath(storedUrl);
+      if (!root.textContent.includes(path) && !(root.innerHTML || '').includes(path)) {
+        delete commentEl.dataset.gcfyTenor;
+        delete commentEl.dataset.gcfyTenorUrl;
+        delete commentEl.dataset.gcfyTenorPending;
+        const gifEl = commentEl.querySelector('.gcfy-comment-gif');
+        if (gifEl) gifEl.remove();
+        if (textEl) {
+          textEl.style.display = '';
+          for (const a of textEl.querySelectorAll('a[style*="display: none"], a[style*="display:none"]')) {
+            if ((a.textContent || '').includes('tenor.com') || (a.href || '').includes('tenor.com')) a.style.display = '';
+          }
+        }
+        continue;
+      }
+      // Same comment, but YouTube may have re-rendered text making the URL visible again.
+      if (textEl && textEl.style.display !== 'none') {
+        const tw = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT);
+        for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+          if (n.data.includes(path) || n.data.includes('tenor.com')) {
+            delete commentEl.dataset.gcfyTenor;
+            delete commentEl.dataset.gcfyTenorUrl;
+            break;
+          }
+        }
+      }
+    }
+
+    for (const commentEl of document.querySelectorAll(
+      'ytd-comment-renderer:not([data-gcfy-tenor]):not([data-gcfy-tenor-pending]), ytd-comment-view-model:not([data-gcfy-tenor]):not([data-gcfy-tenor-pending])',
+    )) {
+      const tenorUrl = tenorUrlFromComment(commentEl);
+      if (tenorUrl) {
+        injectTenorGif(commentEl, tenorUrl);
+        continue;
+      }
+
+      // Numeric-only ID: resolve through the background's Tenor check.
+      const textEl = commentTextEl(commentEl);
+      const text = (textEl || commentEl).textContent.trim();
+      if (!TENOR_ID_ONLY_RE.test(text)) continue;
+      commentEl.dataset.gcfyTenorPending = '1';
+      const pendingId = text;
+      chrome.runtime.sendMessage({ type: 'check', id: pendingId }).then((reply) => {
+        if (!commentEl.isConnected) return;
+        const currentText = (commentTextEl(commentEl) || commentEl).textContent.trim();
+        if (currentText !== pendingId) { delete commentEl.dataset.gcfyTenorPending; return; }
+        if (reply && reply.ok && Array.isArray(reply.gifs) && reply.gifs[0] && reply.gifs[0].preview) {
+          injectTenorGif(commentEl, reply.gifs[0].preview);
+        } else {
+          delete commentEl.dataset.gcfyTenorPending;
+        }
+      }).catch(() => {
+        if (commentEl.isConnected) delete commentEl.dataset.gcfyTenorPending;
+      });
+    }
+  }
+
+  // After a fallback plain-text post, watch for the new comment to appear so it renders quickly.
+  function watchForTenorComment(tenorUrl) {
+    const frag = tenorUrl.replace(/^https?:\/\//, '');
+    const start = Date.now();
+
+    function tryInject() {
+      if (retired) return false;
+      for (const commentEl of document.querySelectorAll(
+        'ytd-comment-renderer:not([data-gcfy-tenor]), ytd-comment-view-model:not([data-gcfy-tenor])',
+      )) {
+        const textEl = commentTextEl(commentEl);
+        const root = textEl || commentEl;
+        const hay = `${root.textContent || ''}\n${root.innerHTML || ''}`;
+        if (!hay.includes(frag) && !hay.includes(tenorPath(tenorUrl))) continue;
+        injectTenorGif(commentEl, tenorUrl);
+        return true;
+      }
+      return false;
+    }
+
+    if (tryInject()) return;
+    const mo = new MutationObserver(() => {
+      if (retired || Date.now() - start > 30000) { mo.disconnect(); return; }
+      if (tryInject()) mo.disconnect();
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+    setTimeout(() => mo.disconnect(), 30000);
+  }
+
   // ----------------------------------------------------------------- posting
 
   function selectRange(editor, range) {
@@ -506,6 +755,7 @@
   // text until then.
   const attachments = new Map(); // ytd-commentbox -> { gif, chip, status, observer, posting }
   let passThrough = false;
+  let lastPostTiming = null;
 
   // YouTube greys its Comment button out by swapping its style class for a
   // disabled one: [disabled, enabled], current and older class names.
@@ -650,6 +900,8 @@
     const submit = submitOf(box);
     if (!att || att.posting || !editor || !submit) return;
 
+    const timing = { started: Date.now(), armedMs: null, resultMs: null, fallbackMs: null, totalMs: null, path: 'native' };
+    lastPostTiming = timing;
     const nonce = newNonce();
     const marker = `[[gif:${att.gif.id}:${nonce}]]`;
     let settle;
@@ -696,6 +948,7 @@
       // Without the page hook the marker would be posted as plain text, so
       // nothing is typed into the box until the hook has answered.
       const armed = await Promise.race([armedPromise, sleep(ARM_TIMEOUT_MS).then(() => false)]);
+      timing.armedMs = Date.now() - timing.started;
       if (armed !== true) {
         setChipStatus(att, armed === 'refused'
           ? 'Not ready in this tab yet. Try again in a few seconds, or refresh this page.'
@@ -715,6 +968,7 @@
 
       let result = await Promise.race([settled, sleep(SUBMIT_GRACE_MS).then(() => null)]);
       if (!result && seen) result = await Promise.race([settled, sleep(RESULT_TIMEOUT_MS).then(() => null)]);
+      timing.resultMs = Date.now() - timing.started;
 
       if (result && result.ok) {
         detach(box, false);
@@ -723,8 +977,30 @@
       // Failed or never sent: take the marker back out of the box.
       toMain({ type: 'disarm', nonce });
       if (editor.isConnected) removeMarker(editor, marker);
-      setChipStatus(att, (result && result.error) || 'The GIF was not sent. Nothing was posted.', 'error');
+      const errMsg = (result && result.error) || 'The GIF was not sent. Nothing was posted.';
+      // Fallback: post the Tenor media URL as plain text so the comment still lands.
+      // Only when we know nothing was posted; "uncertain" outcomes must not be retried.
+      if (errMsg.includes('Nothing was posted') && editor.isConnected) {
+        const tenorUrl = att.gif && att.gif.preview;
+        if (typeof tenorUrl === 'string' && /^https:\/\/media\d*\.tenor\.com\//.test(tenorUrl)) {
+          const commentText = editorOf(box)?.textContent.trim() || '';
+          const submitBtn = submitOf(box);
+          appendMarker(editor, (commentText ? '\n' : '') + tenorUrl);
+          detach(box, false);
+          await sleep(50);
+          for (let i = 0; i < 20 && submitBtn && submitBtn.disabled; i++) await sleep(50);
+          passThrough = true;
+          try { submitBtn?.click(); } finally { passThrough = false; }
+          timing.fallbackMs = Date.now() - timing.started;
+          timing.path = 'fallback';
+          watchForTenorComment(tenorUrl);
+          return;
+        }
+      }
+      setChipStatus(att, errMsg, 'error');
     } finally {
+      timing.totalMs = Date.now() - timing.started;
+      try { console.debug('[desktop-gifs] post timing', JSON.stringify(timing)); } catch (_) {}
       fromMain.delete(nonce);
       att.posting = false;
       att.chip.toggleAttribute('data-busy', false);
@@ -811,6 +1087,20 @@
     for (const [box, att] of attachments) if (!att.posting) detach(box, false);
   }, { signal });
 
+  // YouTube is an SPA: rescan after navigation/render events so comments that appear
+  // without further mutations (or after recycled nodes) are still decorated.
+  const rescan = () => {
+    if (scanQueued || retired) return;
+    scanQueued = true;
+    requestAnimationFrame(scan);
+  };
+  window.addEventListener('yt-navigate-finish', rescan, { signal });
+  window.addEventListener('yt-page-data-updated', rescan, { signal });
+  document.addEventListener('yt-action', (e) => {
+    const name = e && e.detail && e.detail.actionName;
+    if (name === 'yt-reload-continuation-items-command') rescan();
+  }, { signal });
+
   // ---------------------------------------------------------------- handover
 
   // Lets go of a GIF without removing it, for the copy that comes next.
@@ -833,4 +1123,19 @@
   document.addEventListener(TAKEOVER, retire, { signal });
   document.addEventListener(RELEASED, adoptChips, { signal });
   adoptChips();
+
+  // Test hook: exposes internals only when explicitly requested by tests.
+  if (globalThis.__GCFY_TEST_HOOK__) {
+    globalThis.__GCFY_TEST_HOOK__({
+      decorateTenorComments,
+      tenorUrlFromComment,
+      injectTenorGif,
+      hideTextFragment,
+      watchForTenorComment,
+      scan,
+      attachments,
+      post,
+      getLastPostTiming: () => lastPostTiming,
+    });
+  }
 })();

@@ -123,3 +123,18 @@ html[dark] .gcfy-attachment {
 html[dark] .gcfy-attachment-status[data-kind="error"] {
   color: #ff7b7b;
 }
+
+/* Tenor GIF rendered inside a comment when the comment contains a Tenor URL. */
+.gcfy-comment-gif {
+  display: block;
+  margin-top: 8px;
+}
+
+.gcfy-comment-gif img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 320px;
+  max-height: 240px;
+  border-radius: 12px;
+}
